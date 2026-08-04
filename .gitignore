@@ -95,3 +95,5 @@ ci/tests/specs/policies
 
 local-apps
 tyk-local
+# Claude Code harness artifacts (agent worktrees, local settings)
+.claude/
