@@ -299,6 +299,31 @@ On APIs using HMAC/HTTP‑signature auth (`EnableSignatureChecking`):
 
 Both are Medium (timing needs many samples vs. network jitter; replay needs one captured signature).
 
+### S7 — Upstream certificate‑**pinning** bypass (same class as Chain 1, outbound/MITM side)
+`gateway/cert.go:161‑194` `verifyPeerCertificatePinnedCheck` enables pinning by setting
+`tlsConfig.InsecureSkipVerify = true` (line 167) — disabling normal chain verification — and then
+admits the connection if **any** certificate in the presented chain matches a pinned key:
+
+```go
+tlsConfig.InsecureSkipVerify = true            // cert.go:167 — normal verification OFF
+...
+for _, rawCert := range rawCerts {             // whole chain presented by the upstream
+    fingerprint := crypto.HexSHA256(pub)
+    for _, w := range whitelist { if w == fingerprint { return nil } }  // match on ANY ⇒ pass
+}
+```
+
+Only `rawCerts[0]` (the leaf) is bound to the TLS session. A man‑in‑the‑middle (or a malicious
+upstream) presents `[attacker‑leaf (session uses its key), <pinned‑cert‑appended>]`: the session is
+encrypted to the **attacker's** key while the pin check passes on the appended cert. `validatePublicKeys`
+(`cert.go:197‑225`, used by `customDialTLSCheck`) has the identical any‑match loop. Because
+`InsecureSkipVerify` removes leaf↔pin linkage, the certificate‑pinning control (whose entire purpose
+is to stop MITM of the gateway→upstream connection) is defeated. Medium (MITM threat model). Fix:
+pin against `rawCerts[0]` only, or verify chain linkage. *(Inbound counterpart is Chain 1;
+`ValidateRequestCerts`'s only other caller — the Control API mTLS at `server.go:831` — is not
+exploitable because that path forces `RequireAndVerifyClientCert`, so the TLS layer verifies the
+leaf before the helper runs.)*
+
 ---
 
 ## Cleared during the audit (documented to avoid re‑work)
@@ -318,6 +343,15 @@ Both are Medium (timing needs many samples vs. network jitter; replay needs one 
   found.
 * Control API `/tyk/*` is secret‑gated (`checkIsAPIOwner`) + optional mTLS; admin mass‑assignment
   surfaces are not reachable without the shared secret.
+* A recurrence sweep for the three exploitable classes confirmed the codebase *otherwise* uses the
+  correct patterns — `getClientValidator` (`cert.go:331`), `setCommonNameVerifyPeerCertificate`
+  (`reverse_proxy.go:851`) and every `mw_auth_key.go` cert path verify `PeerCertificates[0]` (the
+  proven leaf); JWT `aud` "any‑match" is correct because the token is signed; `Bearer` scheme
+  parsing is case‑insensitive in the *safe* direction; `AuthORWrapper` and OAS request validation
+  fail **closed**. This makes `ValidateRequestCerts`/pinning (Chain 1, S7) and the case‑sensitive
+  JSON‑RPC gate (Chain 2) the genuine anomalies. (One minor pre‑existing extra: endpoint
+  blacklist‑by‑**method** at `api_definition.go:2146` compares `r.Method` case‑sensitively — backend‑
+  dependent, low severity.)
 
 ---
 
