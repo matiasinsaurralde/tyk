@@ -107,9 +107,26 @@ static‑mTLS→API‑key binding, so it also undermines the identity of those s
 * The **Control API** mTLS path is **not** vulnerable: it early‑returns `RequireAndVerifyClientCert`
   with the ControlAPI `ClientCAs` and installs the leaf validator (`gateway/cert.go:470‑476`).
 
-*(A runnable crypto‑layer PoC — self‑signed leaf + attached authorized cert against a
-`tls.RequestClientCert` server calling `ValidateRequestCerts` — is being finalized and will be
-appended.)*
+### Proof of concept (runnable, passing)
+`internal/crypto/zz_bypass_poc_test.go` (`go test ./internal/crypto/ -run
+TestStaticMTLSChainBypass_PoC`) stands up a real `crypto/tls` server with
+`ClientAuth: tls.RequestClientCert`, builds the allow‑list entry exactly as
+`certs/manager.go:343,376‑378` does (`certID = HexSHA256(DER)` cached in
+`Leaf.Extensions[0].Value`), and calls the real `crypto.ValidateRequestCerts`:
+
+```
+attack   [A,T] (attacker owns only A's key, allowlist=[T]) -> 200 ADMITTED   (peer certs=2; leaf A matches=false; attached T matches=true; leaf-only check would REJECT=true)
+control  [A]   alone                                        -> 403 REJECTED
+control  [T]@idx0 signed with A's key                       -> TLS handshake FAILS ("tls: invalid signature by the client certificate")
+--- PASS: TestStaticMTLSChainBypass_PoC
+```
+
+The third control proves the attacker cannot authenticate *as* `T` directly (TLS
+`CertificateVerify` binds only index 0), so the multi‑cert loop is the sole reason `[A,T]` is
+admitted. **Go stdlib evidence:** `crypto/tls/handshake_server.go` `processCertsFromClient` skips the
+chain‑verification block unless `ClientAuth >= VerifyClientCertIfGiven` (`>=3`; `RequestClientCert==1`)
+and sets `c.peerCertificates = certs` (all presented certs) regardless; `CertificateVerify` is checked
+only against `peerCertificates[0]`.
 
 ---
 
@@ -235,9 +252,16 @@ policy objects **replace** the trusted policy store (`internal/policy/store.go:5
 supplied policy as‑is). The only integrity check is `apply.go:133`
 `if policy.OrgID != *t.orgID { skip }` — validating attacker data against attacker data. Setting the
 embedded `org_id` to the target org (public, low‑entropy) yields `quota_max:-1`, unlimited `rate`,
-and arbitrary `access_rights`. A complete escalation **primitive**; exploitability requires a
-data‑plane path that lands JSON in a session's `meta_data.policies` (under active investigation).
-Fix: never derive the trust boundary (`OrgID`) from the same untrusted object.
+and arbitrary `access_rights`. A complete escalation **primitive**, but a dedicated trace of every
+data‑plane `session.MetaData` writer found **no** remote path that lands the required
+`[]interface{}` under `meta_data.policies`: JWT/OIDC/OAuth writers use fixed keys and overwrite
+metadata; plugin/coprocess writers are string‑typed (the `.([]interface{})` assertion fails) or are
+author‑controlled; and `/tyk/keys` is admin‑secret‑gated. So this is a **latent** primitive, not
+remotely reachable by default. Two hardening concerns remain: an OAuth client's free‑form
+`meta_data` is treated as a trusted policy source via `TagsFromMetadata` (`mw_jwt.go:1164`) for any
+JWT that names that client, and a virtual‑endpoint `SessionMeta` (`map[string]interface{}`) can
+carry a `policies` array unchecked into the session. Fix: never derive the trust boundary (`OrgID`)
+from the same untrusted object, and reserve/strip the `policies` metadata key.
 
 ### S3 — SSRF via URL‑rewrite escape gap
 `gateway/mw_url_rewrite.go:358` skips `url.QueryEscape` for any context value beginning with `http`
@@ -261,15 +285,34 @@ chain with S3's host rewrite).
 `gateway/mw_basic_auth.go:129`) buffer whole bodies, so large/concurrent uploads OOM‑kill the
 process. Default‑config weakness.
 
+### S6 — HMAC / HTTP‑signature auth: non‑constant‑time compare + replay
+On APIs using HMAC/HTTP‑signature auth (`EnableSignatureChecking`):
+* `gateway/mw_http_signature_validation.go:171` compares the computed signature with the
+  attacker‑supplied one via `==` (byte‑wise, short‑circuiting) — a timing side‑channel enabling
+  byte‑by‑byte signature recovery (same class at `signature_validator/validate.go:37,45` using
+  `bytes.Equal`). Fix: `subtle.ConstantTimeCompare`.
+* `gateway/mw_http_signature_validation.go:277‑279` — `checkClockSkew` returns *accept* whenever
+  `HmacAllowedClockSkew <= 0`, which is the **default**, so signatures have an unbounded replay
+  window; and `(request-target)` is not a mandatory signed component (`:416‑418`), so a signature
+  covering only `date` is valid for any method/path/body with that Date. Enables capture‑replay and
+  cross‑endpoint signature reuse.
+
+Both are Medium (timing needs many samples vs. network jitter; replay needs one captured signature).
+
 ---
 
 ## Cleared during the audit (documented to avoid re‑work)
 * MCP **loop‑auth bypass** (`mw_mcp_loop_auth.go`): trust is an internal Go context value set only on
   a gateway‑built upstream request (`mcp_pairing.go:395`), re‑validated against the pairing index —
   **not** forgeable from a client header. Path args are `PathEscape`d.
-* JWT **algorithm confusion**: `assertSigningMethod` (`mw_jwt.go:1694`) enforces the configured method
-  against the token; `go-jose/v3` `JSONWebKeySet.Key(kid)` does exact `KeyID==kid` matching (no
-  wildcard/empty‑kid confusion). *(A dedicated JWT pass is still in flight.)*
+* JWT **signature verification is sound** (dedicated pass complete): `assertSigningMethod`
+  (`mw_jwt.go:1694`) pins the token's actual method to the configured one (RS/HS confusion,
+  `alg=none` blocked); JWKS paths return typed key *objects* from admin‑controlled URLs (no
+  attacker `jwk`/`jku`/`x5u` trust); `go-jose/v3` `JSONWebKeySet.Key(kid)` does exact `KeyID==kid`
+  matching; the IdP registry uses `kid`/`iss` only to *select* among admin‑registered keys and still
+  verifies the signature. The only residual JWT issue is the config‑gated, self‑limiting fail‑open
+  when `JWTSigningMethod` is unset with an inline public‑key `JWTSource` (`mw_jwt.go:1711‑1741`) — a
+  non‑functional config for legitimate RSA clients, so unlikely to be deployed.
 * Request path is otherwise defensively coded (comma‑ok type assertions, bounds‑checked `Split`
   indexing, RE2 regex — no ReDoS, `encoding/json` MaxDepth) — no deterministic single‑request panic
   found.
